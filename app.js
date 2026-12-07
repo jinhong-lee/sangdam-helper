@@ -1215,16 +1215,11 @@ async function aiJSON(system, user, signal) {
   let lastErr;
   for (const model of models.slice(0, 4)) {
     try {
-      const res = await fetch(`${GEMINI}/models/${model}:generateContent`, {
-        method: 'POST', signal,
-        headers: { 'Content-Type': 'application/json', 'x-goog-api-key': profile.geminiKey },
-        body: JSON.stringify({
-          systemInstruction: { parts: [{ text: system }] },
-          contents: [{ role: 'user', parts: [{ text: user }] }],
-          generationConfig: { temperature: 0, responseMimeType: 'application/json' },
-        }),
-      });
-      if (!res.ok) throw await apiError(res);
+      const res = await postGemini(model, 'generateContent', {
+        systemInstruction: { parts: [{ text: system }] },
+        contents: [{ role: 'user', parts: [{ text: user }] }],
+        generationConfig: { temperature: 0, responseMimeType: 'application/json' },
+      }, signal);
       const j = await res.json();
       const text = (j.candidates?.[0]?.content?.parts || []).filter((x) => !x.thought).map((x) => x.text || '').join('');
       return JSON.parse(text);
@@ -2824,18 +2819,40 @@ function friendlyError(e) {
   return '문제가 생겼어요: ' + e.message;
 }
 
+// ---------- 생각 단계 줄이기 (속도) ----------
+// 최신 flash 모델은 답을 쓰기 전 "생각"부터 해서 첫 글자까지 오래 걸림 → 생각 단계를 줄여 대기 시간을 줄임.
+// 모델마다 받는 설정이 달라서(2.5: thinkingBudget, 3 이상: thinkingLevel) 차례로 시도하고,
+// 모델이 설정을 거부하면(400) 다음 후보로, 끝까지 안 되면 설정 없이 보냄. 통한 설정은 모델별로 기억.
+const thinkPick = new Map();
+function thinkOpts(model) {
+  if (thinkPick.has(model)) return [thinkPick.get(model)];
+  if (/gemini-2\.5/.test(model)) return [{ thinkingBudget: 0 }, null];
+  if (/gemini-([3-9]|\d{2})/.test(model)) return [{ thinkingLevel: 'low' }, null];
+  return [{ thinkingLevel: 'low' }, { thinkingBudget: 0 }, null];   // gemini-flash-latest 같은 별칭
+}
+async function postGemini(model, method, body, signal) {
+  const opts = thinkOpts(model);
+  for (let i = 0; ; i++) {
+    const cfg = opts[i];
+    const generationConfig = cfg ? { ...body.generationConfig, thinkingConfig: cfg } : body.generationConfig;
+    const res = await fetch(`${GEMINI}/models/${model}:${method}`, {
+      method: 'POST', signal,
+      headers: { 'Content-Type': 'application/json', 'x-goog-api-key': profile.geminiKey },
+      body: JSON.stringify({ ...body, generationConfig }),
+    });
+    if (res.ok) { thinkPick.set(model, cfg); return res; }
+    const err = await apiError(res);
+    if (err.status === 400 && /think/i.test(err.message) && i < opts.length - 1) continue;
+    throw err;
+  }
+}
+
 async function generate(model, prompt, signal, onText) {
-  const res = await fetch(`${GEMINI}/models/${model}:streamGenerateContent?alt=sse`, {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-goog-api-key': profile.geminiKey },
-    signal,
-    body: JSON.stringify({
-      systemInstruction: { parts: [{ text: prompt.system }] },
-      contents: [{ role: 'user', parts: [{ text: prompt.user }] }],
-      generationConfig: { temperature: 0.4 },
-    }),
-  });
-  if (!res.ok) throw await apiError(res);
+  const res = await postGemini(model, 'streamGenerateContent?alt=sse', {
+    systemInstruction: { parts: [{ text: prompt.system }] },
+    contents: [{ role: 'user', parts: [{ text: prompt.user }] }],
+    generationConfig: { temperature: 0.4 },
+  }, signal);
   const reader = res.body.getReader();
   const decoder = new TextDecoder();
   let buf = '', text = '', finish = '';
